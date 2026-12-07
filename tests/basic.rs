@@ -220,3 +220,65 @@ fn display_patch_operation_default() {
     let op = PatchOperation::default();
     assert_eq!(op.to_string(), r#"{"op":"test","path":"","value":null}"#);
 }
+
+#[test]
+fn test_operation_numeric_equality_rfc6902() {
+    let mut doc: Value = from_str(
+        r#"{
+            "int": 1,
+            "float_int": 1.0,
+            "exp": 1e2,
+            "zero": 0,
+            "neg_zero": -0.0,
+            "neg": -42,
+            "large_exact_2p53": 9007199254740992,
+            "large_odd": 9007199254740993,
+            "i64_min": -9223372036854775808,
+            "i64_max": 9223372036854775807,
+            "u64_max": 18446744073709551615,
+            "nested": { "arr": [1, -0.0, { "k": 100.0 }] }
+        }"#,
+    )
+    .unwrap();
+
+    // RFC 6902 Section 4.6: numbers are equal if their values are numerically equal,
+    // including recursively inside arrays and objects.
+    let ok_patch: Patch = from_str(
+        r#"[
+            { "op": "test", "path": "/int", "value": 1.0 },
+            { "op": "test", "path": "/int", "value": 1e0 },
+            { "op": "test", "path": "/float_int", "value": 1 },
+            { "op": "test", "path": "/exp", "value": 100 },
+            { "op": "test", "path": "/zero", "value": 0.0 },
+            { "op": "test", "path": "/zero", "value": -0.0 },
+            { "op": "test", "path": "/neg_zero", "value": 0 },
+            { "op": "test", "path": "/neg_zero", "value": 0.0 },
+            { "op": "test", "path": "/neg", "value": -42.0 },
+            { "op": "test", "path": "/large_exact_2p53", "value": 9007199254740992.0 },
+            { "op": "test", "path": "/i64_min", "value": -9223372036854775808.0 },
+            { "op": "test", "path": "/nested", "value": { "arr": [1.0, 0, { "k": 1e2 }] } }
+        ]"#,
+    )
+    .unwrap();
+    json_patch::patch(&mut doc, &ok_patch).unwrap();
+
+    // Distinct numeric values (including >2^53 precision boundaries) and non-number types must fail.
+    for failing in [
+        r#"[{ "op": "test", "path": "/int", "value": 1.5 }]"#,
+        r#"[{ "op": "test", "path": "/int", "value": 1.0000000000000002 }]"#,
+        r#"[{ "op": "test", "path": "/neg", "value": -0.0 }]"#,
+        r#"[{ "op": "test", "path": "/neg_zero", "value": -1 }]"#,
+        r#"[{ "op": "test", "path": "/int", "value": "1" }]"#,
+        r#"[{ "op": "test", "path": "/large_odd", "value": 9007199254740992.0 }]"#,
+        r#"[{ "op": "test", "path": "/i64_max", "value": 9223372036854775808.0 }]"#,
+        r#"[{ "op": "test", "path": "/u64_max", "value": 18446744073709551616.0 }]"#,
+        r#"[{ "op": "test", "path": "/nested", "value": { "arr": [1.0, 1, { "k": 1e2 }] } }]"#,
+    ] {
+        let bad_patch: Patch = from_str(failing).unwrap();
+        let err = json_patch::patch(&mut doc, &bad_patch).unwrap_err();
+        assert!(
+            matches!(err.kind, json_patch::PatchErrorKind::TestFailed),
+            "expected TestFailed for {failing}, got {err:?}"
+        );
+    }
+}
