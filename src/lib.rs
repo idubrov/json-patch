@@ -412,6 +412,13 @@ fn mov(doc: &mut Value, from: &Pointer, path: &Pointer) -> Result<Option<Value>,
     if path.starts_with(from) && path.len() != from.len() {
         return Err(PatchErrorKind::CannotMoveInsideItself);
     }
+    // Moving a value to where it already is changes nothing. Don't remove it, as `from` can be the
+    // root, which can't be removed.
+    if from == path {
+        doc.pointer(from.as_str())
+            .ok_or(PatchErrorKind::InvalidFromPointer)?;
+        return Ok(None);
+    }
     let val = remove(doc, from, false).map_err(|err| match err {
         PatchErrorKind::InvalidPointer => PatchErrorKind::InvalidFromPointer,
         err => err,
@@ -619,6 +626,8 @@ fn apply_patches(
                                 value: prev,
                             }));
                         }
+                        // Nothing was moved
+                        None if op.from == op.path => {}
                         None => {
                             undo_stack.push(PatchOperation::Move(MoveOperation {
                                 from: op.path.clone(),
