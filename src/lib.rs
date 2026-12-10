@@ -438,11 +438,79 @@ fn copy(doc: &mut Value, from: &Pointer, path: &Pointer) -> Result<Option<Value>
     add(doc, path, source)
 }
 
+fn u64_eq_f64(u: u64, f: f64) -> bool {
+    // 2^64 is an exact power of two in IEEE-754 binary64; any finite integral f64 in [0.0, 2^64)
+    // (including -0.0) converts to u64 via `as u64` without rounding or saturation.
+    const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0;
+    f.is_finite() && f.fract() == 0.0 && (0.0..TWO_POW_64).contains(&f) && (f as u64) == u
+}
+
+fn i64_eq_f64(i: i64, f: f64) -> bool {
+    // -2^63 (i64::MIN) and 2^63 are exact powers of two in IEEE-754 binary64; any finite integral
+    // f64 in [-2^63, 2^63) converts to i64 via `as i64` without rounding or saturation.
+    const MIN_I64_F64: f64 = -9_223_372_036_854_775_808.0;
+    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+    f.is_finite() && f.fract() == 0.0 && (MIN_I64_F64..TWO_POW_63).contains(&f) && (f as i64) == i
+}
+
+fn numbers_equal(a: &serde_json::Number, b: &serde_json::Number) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Some(u1), Some(u2)) = (a.as_u64(), b.as_u64()) {
+        return u1 == u2;
+    }
+    if let (Some(i1), Some(i2)) = (a.as_i64(), b.as_i64()) {
+        return i1 == i2;
+    }
+    // Non-negative i64 values also satisfy `as_u64()` and were handled above, so reaching here
+    // with one `u64` and one `i64` means a non-negative `u64` (> i64::MAX) vs a negative `i64`.
+    if (a.as_u64().is_some() && b.as_i64().is_some())
+        || (a.as_i64().is_some() && b.as_u64().is_some())
+    {
+        return false;
+    }
+    if let (Some(u), Some(f)) = (a.as_u64(), b.as_f64()) {
+        return u64_eq_f64(u, f);
+    }
+    if let (Some(f), Some(u)) = (a.as_f64(), b.as_u64()) {
+        return u64_eq_f64(u, f);
+    }
+    if let (Some(i), Some(f)) = (a.as_i64(), b.as_f64()) {
+        return i64_eq_f64(i, f);
+    }
+    if let (Some(f), Some(i)) = (a.as_f64(), b.as_i64()) {
+        return i64_eq_f64(i, f);
+    }
+    match (a.as_f64(), b.as_f64()) {
+        (Some(f1), Some(f2)) => f1 == f2,
+        _ => false,
+    }
+}
+
+fn values_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::String(a), Value::String(b)) => a == b,
+        (Value::Number(a), Value::Number(b)) => numbers_equal(a, b),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| values_equal(x, y))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, v)| matches!(b.get(k), Some(bv) if values_equal(v, bv)))
+        }
+        _ => false,
+    }
+}
+
 fn test(doc: &Value, path: &Pointer, expected: &Value) -> Result<(), PatchErrorKind> {
     let target = doc
         .pointer(path.as_str())
         .ok_or(PatchErrorKind::InvalidPointer)?;
-    if *target == *expected {
+    if values_equal(target, expected) {
         Ok(())
     } else {
         Err(PatchErrorKind::TestFailed)
