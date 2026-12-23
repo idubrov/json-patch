@@ -282,3 +282,42 @@ fn test_operation_numeric_equality_rfc6902() {
         );
     }
 }
+
+/// Run with `--features serde_json/arbitrary_precision`, otherwise the numbers are rounded by the
+/// parser already.
+#[test]
+fn test_operation_arbitrary_precision() {
+    if from_str::<Value>("0.10").unwrap().to_string() != "0.10" {
+        return;
+    }
+
+    for (left, right, equal) in [
+        ("100000000000000000001", "100000000000000000002", false),
+        ("100000000000000000000", "1e20", true),
+        ("0.1", "0.10000000000000000001", false),
+        ("0.1", "0.10", true),
+        ("1", "1.00000000000000000001", false),
+        ("1", "1.00000000000000000000", true),
+        ("-1", "-1.00000000000000000001", false),
+        ("18446744073709551615", "1.8446744073709551615e19", true),
+        ("9223372036854775808", "9.223372036854776e18", false),
+        ("1200", "1.2E+3", true),
+        ("1e400", "10e399", true),
+        ("1e400", "-1e400", false),
+        ("0", "1e-400", false),
+        ("0", "-0.0e5", true),
+    ] {
+        for (left, right) in [(left, right), (right, left)] {
+            let mut doc: Value = from_str(left).unwrap();
+            let patch: Patch = from_str(&format!(
+                r#"[{{ "op": "test", "path": "", "value": {right} }}]"#
+            ))
+            .unwrap();
+            assert_eq!(
+                json_patch::patch(&mut doc, &patch).is_ok(),
+                equal,
+                "{left} and {right}"
+            );
+        }
+    }
+}

@@ -63,6 +63,9 @@ jobs:
       - name: Run cargo test
         run: cargo tarpaulin --verbose --all-features --workspace --timeout 120 --out Xml
 
+      - name: Run cargo test with arbitrary precision numbers
+        run: cargo test --verbose --features serde_json/arbitrary_precision
+
       - name: Codecov
         uses: codecov/codecov-action@v7
         with:
