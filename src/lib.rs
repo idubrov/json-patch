@@ -82,6 +82,7 @@ use jsonptr::{index::Index, Pointer, PointerBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fmt::{self, Display, Formatter};
+use std::sync::OnceLock;
 use thiserror::Error;
 
 // So users can instance `jsonptr::PointerBuf` and others without
@@ -453,9 +454,62 @@ fn i64_eq_f64(i: i64, f: f64) -> bool {
     f.is_finite() && f.fract() == 0.0 && (MIN_I64_F64..TWO_POW_63).contains(&f) && (f as i64) == i
 }
 
+/// Exact value of a JSON number: `digits * 10^exponent`, without leading and trailing zeros.
+#[derive(PartialEq)]
+struct Decimal {
+    negative: bool,
+    digits: String,
+    exponent: i64,
+}
+
+impl Decimal {
+    /// Returns `None` if the exponent is out of range.
+    fn new(number: &serde_json::Number) -> Option<Self> {
+        let number = number.to_string();
+        let (negative, number) = match number.strip_prefix('-') {
+            Some(number) => (true, number),
+            None => (false, number.as_str()),
+        };
+        let (mantissa, exponent) = number.split_once(['e', 'E']).unwrap_or((number, "0"));
+        let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let digits = format!("{integer}{fraction}");
+        let digits = digits.trim_start_matches('0');
+        let significant = digits.trim_end_matches('0');
+        if significant.is_empty() {
+            return Some(Self {
+                negative: false,
+                digits: String::new(),
+                exponent: 0,
+            });
+        }
+        let shift = (digits.len() - significant.len()) as i64 - fraction.len() as i64;
+        Some(Self {
+            negative,
+            digits: significant.to_owned(),
+            exponent: exponent.parse::<i64>().ok()?.checked_add(shift)?,
+        })
+    }
+}
+
+/// Whether the `arbitrary_precision` feature of `serde_json` is enabled, so that numbers keep all
+/// their digits. Any crate in the dependency graph can enable it.
+fn arbitrary_precision() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        serde_json::from_str::<serde_json::Number>("0.10").is_ok_and(|n| n.to_string() == "0.10")
+    })
+}
+
 fn numbers_equal(a: &serde_json::Number, b: &serde_json::Number) -> bool {
     if a == b {
         return true;
+    }
+    if arbitrary_precision() {
+        // Converting the numbers to `f64` could make different numbers equal
+        return match (Decimal::new(a), Decimal::new(b)) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
     }
     if let (Some(u1), Some(u2)) = (a.as_u64(), b.as_u64()) {
         return u1 == u2;
