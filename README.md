@@ -80,6 +80,28 @@ assert_eq!(doc, json!({
 }));
 ```
 
+## Value depth limit
+
+`patch` and `patch_unsafe` reject an `add`, `replace`, nontrivial `move`, or
+`copy` when destination pointer token depth plus the inserted value's object/array
+nesting would exceed 128 containers. `PatchErrorKind::DepthLimitExceeded` is
+returned before cloning the input value or removing a move source. This prevents
+flat transformation sequences from building values whose recursive cloning or
+ordinary cleanup can overflow a worker thread's stack.
+
+This intentionally rejects some formerly accepted, RFC-valid operations,
+including insertion of existing deep values. An over-limit operation may report
+this error before an invalid destination is checked. An identity move that
+changes nothing retains its existing behavior. Ordinary `patch` rolls back
+preceding changes; `patch_unsafe` retains preceding successful operations.
+
+Successful insertion adds an O(value nodes) depth-first preflight and O(depth)
+auxiliary memory. In particular, moving a large value now also scans its subtree.
+Applications accepting untrusted patches still need request, operation,
+document-size and work budgets. This limit does not validate every preexisting
+document branch, bound merge/diff, width/aggregate work/undo memory/OOM, or
+guarantee safety on every caller-selected stack.
+
 ## License
 
 Licensed under either of

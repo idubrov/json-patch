@@ -76,6 +76,28 @@
 //! }));
 //! # }
 //! ```
+//!
+//! ## Value depth limit
+//!
+//! `patch` and `patch_unsafe` reject an `add`, `replace`, nontrivial `move`, or
+//! `copy` when destination pointer token depth plus the inserted value's object/array
+//! nesting would exceed 128 containers. `PatchErrorKind::DepthLimitExceeded` is
+//! returned before cloning the input value or removing a move source. This prevents
+//! flat transformation sequences from building values whose recursive cloning or
+//! ordinary cleanup can overflow a worker thread's stack.
+//!
+//! This intentionally rejects some formerly accepted, RFC-valid operations,
+//! including insertion of existing deep values. An over-limit operation may report
+//! this error before an invalid destination is checked. An identity move that
+//! changes nothing retains its existing behavior. Ordinary `patch` rolls back
+//! preceding changes; `patch_unsafe` retains preceding successful operations.
+//!
+//! Successful insertion adds an O(value nodes) depth-first preflight and O(depth)
+//! auxiliary memory. In particular, moving a large value now also scans its subtree.
+//! Applications accepting untrusted patches still need request, operation,
+//! document-size and work budgets. This limit does not validate every preexisting
+//! document branch, bound merge/diff, width/aggregate work/undo memory/OOM, or
+//! guarantee safety on every caller-selected stack.
 #![warn(missing_docs)]
 
 use jsonptr::{index::Index, Pointer, PointerBuf};
@@ -302,6 +324,12 @@ pub enum PatchErrorKind {
     /// `move` operation failed because target is inside the `from` location.
     #[error("cannot move the value inside itself")]
     CannotMoveInsideItself,
+    /// An inserted or moved value would exceed the maximum container depth of 128.
+    #[error("value would exceed maximum container depth of {limit}")]
+    DepthLimitExceeded {
+        /// Maximum number of nested object or array containers.
+        limit: usize,
+    },
 }
 
 impl From<jsonptr::index::ParseIndexError> for PatchErrorKind {
@@ -419,6 +447,10 @@ fn mov(doc: &mut Value, from: &Pointer, path: &Pointer) -> Result<Option<Value>,
             .ok_or(PatchErrorKind::InvalidFromPointer)?;
         return Ok(None);
     }
+    let source = doc
+        .pointer(from.as_str())
+        .ok_or(PatchErrorKind::InvalidFromPointer)?;
+    check_depth(source, path)?;
     let val = remove(doc, from, false).map_err(|err| match err {
         PatchErrorKind::InvalidPointer => PatchErrorKind::InvalidFromPointer,
         err => err,
@@ -430,11 +462,70 @@ fn mov(doc: &mut Value, from: &Pointer, path: &Pointer) -> Result<Option<Value>,
     })
 }
 
+const MAX_VALUE_DEPTH: usize = 128;
+
+enum ValueChildren<'a> {
+    Array(std::slice::Iter<'a, Value>),
+    Object(serde_json::map::Values<'a>),
+}
+
+impl<'a> Iterator for ValueChildren<'a> {
+    type Item = &'a Value;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Array(values) => values.next(),
+            Self::Object(values) => values.next(),
+        }
+    }
+}
+
+fn check_depth(source: &Value, path: &Pointer) -> Result<(), PatchErrorKind> {
+    let path_depth = path.count();
+    let exceeded = || PatchErrorKind::DepthLimitExceeded {
+        limit: MAX_VALUE_DEPTH,
+    };
+    if path_depth > MAX_VALUE_DEPTH {
+        return Err(exceeded());
+    }
+
+    // Keep one iterator per open container, rather than queuing all children.
+    // This walk neither clones values nor recurses on the process stack.
+    let mut stack = Vec::new();
+    let mut next = Some(source);
+    while let Some(value) = next {
+        let children = match value {
+            Value::Array(values) => Some(ValueChildren::Array(values.iter())),
+            Value::Object(values) => Some(ValueChildren::Object(values.values())),
+            _ => None,
+        };
+        if let Some(children) = children {
+            if stack.len() >= MAX_VALUE_DEPTH - path_depth {
+                return Err(exceeded());
+            }
+            stack.push(children);
+        }
+        next = loop {
+            match stack.last_mut() {
+                Some(children) => match children.next() {
+                    Some(value) => break Some(value),
+                    None => {
+                        stack.pop();
+                    }
+                },
+                None => break None,
+            }
+        };
+    }
+    Ok(())
+}
+
 fn copy(doc: &mut Value, from: &Pointer, path: &Pointer) -> Result<Option<Value>, PatchErrorKind> {
     let source = doc
         .pointer(from.as_str())
-        .ok_or(PatchErrorKind::InvalidFromPointer)?
-        .clone();
+        .ok_or(PatchErrorKind::InvalidFromPointer)?;
+    check_depth(source, path)?;
+    let source = source.clone();
     add(doc, path, source)
 }
 
@@ -521,6 +612,10 @@ fn test(doc: &Value, path: &Pointer, expected: &Value) -> Result<(), PatchErrorK
 /// failed, all previous operations are reverted. In case of internal error resulting in panic,
 /// document might be left in inconsistent state.
 ///
+/// Inserted and moved values are rejected before cloning or source removal if destination token
+/// depth plus value container nesting exceeds 128. Overall request/document/work sizes and every
+/// preexisting document branch are not bounded here; see the crate-level value-depth limits.
+///
 /// # Example
 /// Create and patch document:
 ///
@@ -562,6 +657,9 @@ pub fn patch(doc: &mut Value, patch: &[PatchOperation]) -> Result<(), PatchError
 /// Patch provided JSON document (given as `serde_json::Value`) in-place. Different from [`patch`]
 /// if any patch failed, the document is left in an inconsistent state. In case of internal error
 /// resulting in panic, document might be left in inconsistent state.
+///
+/// The same 128-container inserted-value limit as [`patch`] applies; earlier successful operations
+/// remain applied when a later operation is rejected.
 ///
 /// # Example
 /// Create and patch document:
@@ -638,6 +736,8 @@ fn apply_patches(
     for (operation, patch) in patches.iter().enumerate() {
         match patch {
             PatchOperation::Add(ref op) => {
+                check_depth(&op.value, &op.path)
+                    .map_err(|e| translate_error(e, operation, &op.path))?;
                 let prev = add(doc, &op.path, op.value.clone())
                     .map_err(|e| translate_error(e, operation, &op.path))?;
                 if let Some(&mut ref mut undo_stack) = undo_stack {
@@ -663,6 +763,8 @@ fn apply_patches(
                 }
             }
             PatchOperation::Replace(ref op) => {
+                check_depth(&op.value, &op.path)
+                    .map_err(|e| translate_error(e, operation, &op.path))?;
                 let prev = replace(doc, &op.path, op.value.clone())
                     .map_err(|e| translate_error(e, operation, &op.path))?;
                 if let Some(&mut ref mut undo_stack) = undo_stack {
